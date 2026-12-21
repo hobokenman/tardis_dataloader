@@ -53,7 +53,6 @@ log = logging.getLogger(__name__)
 
 EXCHANGE = "binance-futures"
 MARKET_DIR = "binance/um_perpetual"
-SYMBOL_RE = re.compile(r"^[A-Z0-9]+$")
 # Relative difference above which two bar values count as different in --compare.
 COMPARE_TOLERANCE = 1e-9
 
@@ -86,14 +85,25 @@ VIKRON_FUTURES_BARS: BarTable = dataclasses.replace(
 @dataclass(frozen=True)
 class VikronFile:
     path: Path
+    # The path relative to the download root: the file's key in the load log.
+    name: str
     data_type: str
     symbol: str
     day: dt.date
     size: int
     mtime: dt.datetime
 
-    def relative_to(self, root: Path) -> str:
-        return str(self.path.relative_to(root))
+    @property
+    def mtime_s(self) -> int:
+        return int(self.mtime.timestamp())
+
+
+@dataclass(frozen=True)
+class Discovery:
+    # Each day's files of the symbols with a file of every data type, sorted by day.
+    days: dict[dt.date, list[VikronFile]]
+    # (day, symbol, data types without a file) for symbols left out for lacking files.
+    incomplete: list[tuple[dt.date, str, list[str]]]
 
 
 def discover_days(
@@ -101,10 +111,11 @@ def discover_days(
     start: dt.date | None = None,
     end: dt.date | None = None,
     symbols: Iterable[str] | None = None,
-) -> dict[dt.date, list[VikronFile]]:
-    """Each day's files, sorted by day.
+) -> Discovery:
+    """The files of each day in [start, end], of ``symbols`` (default: every symbol).
 
-    Days whose data types do not all hold the same symbols are skipped with a warning.
+    A symbol that lacks a file of some data type that day (no data, or a download still
+    running) is left out of the day, with a warning, rather than built from partial data.
     """
     wanted = set(symbols) if symbols is not None else None
     found: dict[dt.date, dict[str, dict[str, VikronFile]]] = {}
@@ -118,11 +129,12 @@ def discover_days(
             if (start and day < start) or (end and day > end):
                 continue
             symbol = path.name.removesuffix(".csv.zst")
-            if not SYMBOL_RE.match(symbol) or (wanted is not None and symbol not in wanted):
+            if wanted is not None and symbol not in wanted:
                 continue
             stat = path.stat()
-            found.setdefault(day, {}).setdefault(data_type, {})[symbol] = VikronFile(
+            found.setdefault(day, {}).setdefault(symbol, {})[data_type] = VikronFile(
                 path=path,
+                name=str(path.relative_to(root)),
                 data_type=data_type,
                 symbol=symbol,
                 day=day,
@@ -131,36 +143,24 @@ def discover_days(
             )
 
     days: dict[dt.date, list[VikronFile]] = {}
+    incomplete: list[tuple[dt.date, str, list[str]]] = []
     for day in sorted(found):
-        by_type = found[day]
-        if set(by_type) != set(DAY_DATASETS):
-            log.warning("%s: skipped, files only for %s", day, sorted(by_type))
-            continue
-        symbol_sets = {t: frozenset(files) for t, files in by_type.items()}
-        if len(set(symbol_sets.values())) != 1:
-            # A symbol missing from one data type (no data, or a download still running)
-            # must not leave the day's bars silently incomplete, so the whole day waits.
-            common = frozenset.intersection(*symbol_sets.values())
-            log.warning(
-                "%s: skipped, data types hold different symbols: %s",
-                day,
-                "; ".join(
-                    f"{t} lacks {sorted(common ^ s)}" for t, s in sorted(symbol_sets.items())
-                ),
-            )
-            continue
-        days[day] = [f for t in DAY_DATASETS for f in by_type[t].values()]
-    return days
-
-
-def _utc(at: dt.datetime) -> dt.datetime:
-    """clickhouse-connect returns UTC columns as naive datetimes; file times are aware."""
-    return at.replace(tzinfo=dt.UTC) if at.tzinfo is None else at
+        files: list[VikronFile] = []
+        for symbol, by_type in sorted(found[day].items()):
+            missing = [t for t in DAY_DATASETS if t not in by_type]
+            if missing:
+                incomplete.append((day, symbol, missing))
+                log.warning("%s %s: left out, no %s file", day, symbol, " or ".join(missing))
+                continue
+            files.extend(by_type[t] for t in DAY_DATASETS)
+        if files:
+            days[day] = files
+    return Discovery(days, incomplete)
 
 
 def select_days(
     days: dict[dt.date, list[VikronFile]],
-    built: dict[dt.date, dt.datetime],
+    loaded: dict[str, tuple[int, int]],
     target: dict[dt.date, frozenset[str]],
     force: bool = False,
 ) -> dict[dt.date, list[VikronFile]]:
@@ -168,23 +168,22 @@ def select_days(
 
     A day whose bars already hold symbols without files is skipped with a warning: its
     partition cannot be replaced without deleting them (the Tardis-built days before
-    Vikron's history). Otherwise, unless ``force``, a day is skipped when it was built after
-    its files last changed and its bars already hold every symbol with files, so a run
-    limited by ``--symbols`` does not mark the day's other symbols as built.
+    Vikron's history). Otherwise, unless ``force``, a day is skipped when every one of its
+    files is in the load log (``loaded``: name -> size, mtime in seconds) as it is on disk,
+    so a day is rebuilt when a file is new or changed, including a symbol a ``--symbols``
+    run left out.
     """
     todo = {}
     for day, files in days.items():
-        symbols = frozenset(f.symbol for f in files)
-        held = target.get(day, frozenset())
-        if held - symbols:
+        others = target.get(day, frozenset()) - {f.symbol for f in files}
+        if others:
             log.warning(
                 "%s: skipped, its bars hold %d symbols without files, which a rebuild would delete",
                 day,
-                len(held - symbols),
+                len(others),
             )
             continue
-        up_to_date = day in built and _utc(built[day]) >= max(f.mtime for f in files)
-        if not force and up_to_date and symbols <= held:
+        if not force and all(loaded.get(f.name) == (f.size, f.mtime_s) for f in files):
             continue
         todo[day] = files
     return todo
@@ -194,13 +193,14 @@ def _strip_codec(type_: str) -> str:
     return re.sub(r"\s+CODEC\(.*\)$", "", type_)
 
 
-def insert_sql(database: str, dataset: Dataset, symbol: str) -> str:
-    """INSERT of one symbol's file, read from the request body in CSVWithNames."""
-    if not SYMBOL_RE.match(symbol):
-        raise ValueError(f"unexpected symbol {symbol!r}")
+def insert_sql(database: str, dataset: Dataset) -> str:
+    """INSERT of a file, read from the request body in CSVWithNames.
+
+    The symbol is the query parameter ``symbol``, sent with the request.
+    """
     file_columns = dataset.columns[2:]  # the files have no exchange and symbol columns
     structure = []
-    values = [f"'{EXCHANGE}'", f"'{symbol}'"]
+    values = [f"'{EXCHANGE}'", "{symbol:String}"]
     for name, type_ in file_columns:
         if type_ in TIMESTAMP_TYPES:
             structure.append(f"`{name}` {TIMESTAMP_TYPES[type_][0]}")
@@ -246,9 +246,16 @@ class HttpInserter:
             maxsize=workers, timeout=urllib3.Timeout(connect=600, read=6 * 3600), retries=False
         )
 
-    def insert(self, sql: str, path: Path) -> int:
-        """Insert the file; return the rows written."""
-        params = urlencode({"query": sql, "wait_end_of_query": 1, "async_insert": 0})
+    def insert(self, sql: str, path: Path, parameters: dict[str, str]) -> int:
+        """Insert the file with the query's ``parameters``; return the rows written."""
+        params = urlencode(
+            {
+                "query": sql,
+                "wait_end_of_query": 1,
+                "async_insert": 0,
+                **{f"param_{k}": v for k, v in parameters.items()},
+            }
+        )
         try:
             with path.open("rb") as body:
                 response = self.pool.request(
@@ -293,9 +300,17 @@ class VikronBarBuilder:
             self.client.command(dataset.create_table_sql(self.database))
         self.bars.ensure_tables()
 
-    def built_days(self) -> dict[dt.date, dt.datetime]:
-        """day -> built_at (UTC) for days already built."""
-        return {d: _utc(at) for d, at in self.bars.built_days().items()}
+    def loaded_files(self) -> dict[str, tuple[int, int]]:
+        """file name -> (size, mtime in seconds) for files whose day's bars were built."""
+        if not self.client.command(f"EXISTS TABLE `{self.database}`.`{LOAD_LOG_TABLE}`"):
+            return {}
+        rows = self.client.query(
+            f"SELECT file, file_size, toUnixTimestamp(file_mtime) "
+            f"FROM `{self.database}`.`{LOAD_LOG_TABLE}` FINAL "
+            f"WHERE `table` IN {{t:Array(String)}}",
+            parameters={"t": [d.table for d in DAY_DATASETS.values()]},
+        ).result_rows
+        return {str(f): (int(size), int(mtime)) for f, size, mtime in rows}
 
     def target_symbols(self, days: Iterable[dt.date]) -> dict[dt.date, frozenset[str]]:
         """day -> the symbols the target already holds bars of, for days with any bars."""
@@ -332,7 +347,8 @@ class VikronBarBuilder:
 
         def insert(f: VikronFile) -> int:
             dataset = DAY_DATASETS[f.data_type]
-            return self.inserter.insert(insert_sql(self.database, dataset, f.symbol), f.path)
+            sql = insert_sql(self.database, dataset)
+            return self.inserter.insert(sql, f.path, {"symbol": f.symbol})
 
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             written = dict(zip(files, pool.map(insert, files), strict=True))
@@ -362,9 +378,7 @@ class VikronBarBuilder:
                         f"{f.path}: inserted {written[f]} rows but the day table holds {n}. "
                         f"Target table left unchanged."
                     )
-                log_rows.append(
-                    [dataset.table, f.relative_to(self.root), day, f.size, f.mtime, n - bad, bad]
-                )
+                log_rows.append([dataset.table, f.name, day, f.size, f.mtime, n - bad, bad])
             if got:
                 raise LoadError(f"{day} {data_type}: rows of unexpected symbols {sorted(got)}")
 

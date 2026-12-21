@@ -45,56 +45,74 @@ def test_discover_days_groups_files_of_every_type(tmp_path: Path) -> None:
     for t in DAY_DATASETS:
         for s in ("BTCUSDT", "ETHUSDT"):
             _write(tmp_path, t, "2025-09-11", s)
-    _write(tmp_path, "trades", "2025-09-12", "BTCUSDT")  # only one type: skipped
 
-    days = discover_days(tmp_path)
+    found = discover_days(tmp_path)
 
-    assert list(days) == [dt.date(2025, 9, 11)]
-    assert sorted((f.data_type, f.symbol) for f in days[dt.date(2025, 9, 11)]) == sorted(
+    assert list(found.days) == [dt.date(2025, 9, 11)]
+    assert found.incomplete == []
+    files = found.days[dt.date(2025, 9, 11)]
+    assert sorted((f.data_type, f.symbol) for f in files) == sorted(
         (t, s) for t in DAY_DATASETS for s in ("BTCUSDT", "ETHUSDT")
     )
-    only_eth = discover_days(tmp_path, symbols=["ETHUSDT"])
+    assert files[0].name.startswith("binance/um_perpetual/")
+    only_eth = discover_days(tmp_path, symbols=["ETHUSDT"]).days
     assert {f.symbol for f in only_eth[dt.date(2025, 9, 11)]} == {"ETHUSDT"}
-    assert discover_days(tmp_path, start=dt.date(2025, 9, 12)) == {}
+    assert discover_days(tmp_path, start=dt.date(2025, 9, 12)).days == {}
 
 
-def test_discover_days_skips_days_whose_types_hold_different_symbols(tmp_path: Path) -> None:
-    for day in ("2025-09-11", "2025-09-12"):
-        for t in DAY_DATASETS:
-            _write(tmp_path, t, day, "BTCUSDT")
+def test_discover_days_leaves_out_only_symbols_lacking_a_file(tmp_path: Path) -> None:
+    for t in DAY_DATASETS:
+        _write(tmp_path, t, "2025-09-11", "BTCUSDT")
     _write(tmp_path, "trades", "2025-09-11", "ETHUSDT")  # no ticker or liquidations file
+    _write(tmp_path, "trades", "2025-09-12", "BTCUSDT")  # a day still downloading
 
-    assert list(discover_days(tmp_path)) == [dt.date(2025, 9, 12)]
+    found = discover_days(tmp_path)
+
+    assert {f.symbol for f in found.days[dt.date(2025, 9, 11)]} == {"BTCUSDT"}
+    assert dt.date(2025, 9, 12) not in found.days
+    assert found.incomplete == [
+        (dt.date(2025, 9, 11), "ETHUSDT", ["derivative_ticker", "liquidations"]),
+        (dt.date(2025, 9, 12), "BTCUSDT", ["derivative_ticker", "liquidations"]),
+    ]
+
+
+def test_discover_days_keeps_symbols_of_any_name(tmp_path: Path) -> None:
+    for t in DAY_DATASETS:
+        _write(tmp_path, t, "2025-09-11", "币安人生USDT")
+    assert {f.symbol for f in discover_days(tmp_path).days[dt.date(2025, 9, 11)]} == {
+        "币安人生USDT"
+    }
 
 
 def _files(tmp_path: Path, day: str, symbols: tuple[str, ...]) -> list[VikronFile]:
     for t in DAY_DATASETS:
         for s in symbols:
             _write(tmp_path, t, day, s)
-    return discover_days(tmp_path)[dt.date.fromisoformat(day)]
+    return discover_days(tmp_path).days[dt.date.fromisoformat(day)]
 
 
-def test_select_days_compares_naive_build_times_with_file_times(tmp_path: Path) -> None:
+def _loaded(files: list[VikronFile]) -> dict[str, tuple[int, int]]:
+    return {f.name: (f.size, f.mtime_s) for f in files}
+
+
+def test_select_days_skips_days_whose_files_are_all_loaded(tmp_path: Path) -> None:
     day = dt.date(2025, 9, 11)
     files = _files(tmp_path, "2025-09-11", ("BTCUSDT",))
-    newest = max(f.mtime for f in files)
     held = {day: frozenset({"BTCUSDT"})}
-    # clickhouse-connect returns naive UTC datetimes.
-    after = (newest + dt.timedelta(minutes=1)).replace(tzinfo=None)
-    before = (newest - dt.timedelta(minutes=1)).replace(tzinfo=None)
+    changed = {**_loaded(files), files[0].name: (files[0].size + 1, files[0].mtime_s)}
 
-    assert select_days({day: files}, {day: after}, held) == {}
-    assert select_days({day: files}, {day: before}, held) == {day: files}
-    assert select_days({day: files}, {day: after}, held, force=True) == {day: files}
+    assert select_days({day: files}, _loaded(files), held) == {}
+    assert select_days({day: files}, changed, held) == {day: files}
+    assert select_days({day: files}, _loaded(files), held, force=True) == {day: files}
     assert select_days({day: files}, {}, {}) == {day: files}
 
 
-def test_select_days_rebuilds_days_built_for_fewer_symbols(tmp_path: Path) -> None:
+def test_select_days_rebuilds_days_with_symbols_not_yet_loaded(tmp_path: Path) -> None:
     day = dt.date(2025, 9, 11)
     files = _files(tmp_path, "2025-09-11", ("BTCUSDT", "ETHUSDT"))
-    later = max(f.mtime for f in files) + dt.timedelta(minutes=1)
+    btc_only = _loaded([f for f in files if f.symbol == "BTCUSDT"])
 
-    todo = select_days({day: files}, {day: later}, {day: frozenset({"BTCUSDT"})})
+    todo = select_days({day: files}, btc_only, {day: frozenset({"BTCUSDT"})})
 
     assert todo == {day: files}
 
@@ -119,7 +137,7 @@ def test_insert_turns_lost_connections_into_retryable_errors(tmp_path: Path) -> 
 
     inserter.pool = cast(urllib3.PoolManager, LostPool())
     with pytest.raises(InsertError) as e:
-        inserter.insert("INSERT", path)
+        inserter.insert("INSERT", path, {"symbol": "BTCUSDT"})
     assert e.value.retryable
 
 
@@ -130,16 +148,15 @@ def test_file_headers_are_the_datasets_without_exchange_and_symbol() -> None:
 
 
 def test_insert_sql_adds_symbol_and_converts_microseconds() -> None:
-    sql = insert_sql("market", DAY_DATASETS["derivative_ticker"], "BTCUSDT")
+    sql = insert_sql("market", DAY_DATASETS["derivative_ticker"])
     assert sql.startswith("INSERT INTO `market`.`tardis_vikron_futures_derivative_ticker` (")
     assert (
-        "SELECT 'binance-futures', 'BTCUSDT', fromUnixTimestamp64Micro(`timestamp`, 'UTC')" in sql
+        "SELECT 'binance-futures', {symbol:String}, fromUnixTimestamp64Micro(`timestamp`, 'UTC')"
+        in sql
     )
     assert "`funding_timestamp` Nullable(Int64)" in sql
     assert "CODEC" not in sql
     assert sql.endswith("FORMAT CSVWithNames")
-    with pytest.raises(ValueError):
-        insert_sql("market", DAY_DATASETS["trades"], "BTC'; DROP")
 
 
 def test_vikron_bars_are_the_futures_bars_read_from_the_day_tables() -> None:
