@@ -102,9 +102,9 @@ def discover_days(
     end: dt.date | None = None,
     symbols: Iterable[str] | None = None,
 ) -> dict[dt.date, list[VikronFile]]:
-    """Each day's files, for days with files of every data type, sorted by day.
+    """Each day's files, sorted by day.
 
-    Raises LoadError if a day's data types do not hold the same symbols.
+    Days whose data types do not all hold the same symbols are skipped with a warning.
     """
     wanted = set(symbols) if symbols is not None else None
     found: dict[dt.date, dict[str, dict[str, VikronFile]]] = {}
@@ -138,12 +138,56 @@ def discover_days(
             continue
         symbol_sets = {t: frozenset(files) for t, files in by_type.items()}
         if len(set(symbol_sets.values())) != 1:
-            raise LoadError(
-                f"{day}: data types hold different symbols: "
-                + "; ".join(f"{t} {sorted(s)}" for t, s in sorted(symbol_sets.items()))
+            # A symbol missing from one data type (no data, or a download still running)
+            # must not leave the day's bars silently incomplete, so the whole day waits.
+            common = frozenset.intersection(*symbol_sets.values())
+            log.warning(
+                "%s: skipped, data types hold different symbols: %s",
+                day,
+                "; ".join(
+                    f"{t} lacks {sorted(common ^ s)}" for t, s in sorted(symbol_sets.items())
+                ),
             )
+            continue
         days[day] = [f for t in DAY_DATASETS for f in by_type[t].values()]
     return days
+
+
+def _utc(at: dt.datetime) -> dt.datetime:
+    """clickhouse-connect returns UTC columns as naive datetimes; file times are aware."""
+    return at.replace(tzinfo=dt.UTC) if at.tzinfo is None else at
+
+
+def select_days(
+    days: dict[dt.date, list[VikronFile]],
+    built: dict[dt.date, dt.datetime],
+    target: dict[dt.date, frozenset[str]],
+    force: bool = False,
+) -> dict[dt.date, list[VikronFile]]:
+    """The days to build.
+
+    A day whose bars already hold symbols without files is skipped with a warning: its
+    partition cannot be replaced without deleting them (the Tardis-built days before
+    Vikron's history). Otherwise, unless ``force``, a day is skipped when it was built after
+    its files last changed and its bars already hold every symbol with files, so a run
+    limited by ``--symbols`` does not mark the day's other symbols as built.
+    """
+    todo = {}
+    for day, files in days.items():
+        symbols = frozenset(f.symbol for f in files)
+        held = target.get(day, frozenset())
+        if held - symbols:
+            log.warning(
+                "%s: skipped, its bars hold %d symbols without files, which a rebuild would delete",
+                day,
+                len(held - symbols),
+            )
+            continue
+        up_to_date = day in built and _utc(built[day]) >= max(f.mtime for f in files)
+        if not force and up_to_date and symbols <= held:
+            continue
+        todo[day] = files
+    return todo
 
 
 def _strip_codec(type_: str) -> str:
@@ -205,14 +249,18 @@ class HttpInserter:
     def insert(self, sql: str, path: Path) -> int:
         """Insert the file; return the rows written."""
         params = urlencode({"query": sql, "wait_end_of_query": 1, "async_insert": 0})
-        with path.open("rb") as body:
-            response = self.pool.request(
-                "POST",
-                f"{self.url}?{params}",
-                body=body,
-                headers={**self.headers, "Content-Length": str(path.stat().st_size)},
-                preload_content=True,
-            )
+        try:
+            with path.open("rb") as body:
+                response = self.pool.request(
+                    "POST",
+                    f"{self.url}?{params}",
+                    body=body,
+                    headers={**self.headers, "Content-Length": str(path.stat().st_size)},
+                    preload_content=True,
+                )
+        except urllib3.exceptions.HTTPError as e:
+            # Connection lost or timed out: the day restarts from empty tables, so retry it.
+            raise InsertError(f"{path}: {e!r}", retryable=True) from e
         if response.status != 200:
             code_header = response.headers.get("X-ClickHouse-Exception-Code")
             code = int(code_header) if code_header else None
@@ -246,7 +294,23 @@ class VikronBarBuilder:
         self.bars.ensure_tables()
 
     def built_days(self) -> dict[dt.date, dt.datetime]:
-        return self.bars.built_days()
+        """day -> built_at (UTC) for days already built."""
+        return {d: _utc(at) for d, at in self.bars.built_days().items()}
+
+    def target_symbols(self, days: Iterable[dt.date]) -> dict[dt.date, frozenset[str]]:
+        """day -> the symbols the target already holds bars of, for days with any bars."""
+        ids = sorted(d.strftime("%Y%m%d") for d in days)
+        if not ids or not self.client.command(f"EXISTS TABLE {self.bars.table}"):
+            return {}
+        rows = self.client.query(
+            f"SELECT _partition_id, groupUniqArray(symbol) FROM {self.bars.table} "
+            f"WHERE _partition_id IN {{ids:Array(String)}} GROUP BY _partition_id",
+            parameters={"ids": ids},
+        ).result_rows
+        return {
+            dt.datetime.strptime(str(pid), "%Y%m%d").date(): frozenset(map(str, symbols))
+            for pid, symbols in rows
+        }
 
     def clear(self) -> None:
         for dataset in DAY_DATASETS.values():

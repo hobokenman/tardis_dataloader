@@ -5,19 +5,24 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+import urllib3
 import zstandard
 from clickhouse_connect.driver.client import Client
 from test_bars import SOURCES, TARGET, FakeClient
 
 from tardis_dataloader.bar_builder import BarBuilder, BuildError
 from tardis_dataloader.bars import FUTURES_BARS
-from tardis_dataloader.loader import LoadError
+from tardis_dataloader.config import Settings
 from tardis_dataloader.vikron import (
     DAY_DATASETS,
     MARKET_DIR,
     VIKRON_FUTURES_BARS,
+    HttpInserter,
+    InsertError,
+    VikronFile,
     discover_days,
     insert_sql,
+    select_days,
 )
 
 HEADERS = {
@@ -53,12 +58,69 @@ def test_discover_days_groups_files_of_every_type(tmp_path: Path) -> None:
     assert discover_days(tmp_path, start=dt.date(2025, 9, 12)) == {}
 
 
-def test_discover_days_rejects_types_with_different_symbols(tmp_path: Path) -> None:
+def test_discover_days_skips_days_whose_types_hold_different_symbols(tmp_path: Path) -> None:
+    for day in ("2025-09-11", "2025-09-12"):
+        for t in DAY_DATASETS:
+            _write(tmp_path, t, day, "BTCUSDT")
+    _write(tmp_path, "trades", "2025-09-11", "ETHUSDT")  # no ticker or liquidations file
+
+    assert list(discover_days(tmp_path)) == [dt.date(2025, 9, 12)]
+
+
+def _files(tmp_path: Path, day: str, symbols: tuple[str, ...]) -> list[VikronFile]:
     for t in DAY_DATASETS:
-        _write(tmp_path, t, "2025-09-11", "BTCUSDT")
-    _write(tmp_path, "trades", "2025-09-11", "ETHUSDT")
-    with pytest.raises(LoadError, match="different symbols"):
-        discover_days(tmp_path)
+        for s in symbols:
+            _write(tmp_path, t, day, s)
+    return discover_days(tmp_path)[dt.date.fromisoformat(day)]
+
+
+def test_select_days_compares_naive_build_times_with_file_times(tmp_path: Path) -> None:
+    day = dt.date(2025, 9, 11)
+    files = _files(tmp_path, "2025-09-11", ("BTCUSDT",))
+    newest = max(f.mtime for f in files)
+    held = {day: frozenset({"BTCUSDT"})}
+    # clickhouse-connect returns naive UTC datetimes.
+    after = (newest + dt.timedelta(minutes=1)).replace(tzinfo=None)
+    before = (newest - dt.timedelta(minutes=1)).replace(tzinfo=None)
+
+    assert select_days({day: files}, {day: after}, held) == {}
+    assert select_days({day: files}, {day: before}, held) == {day: files}
+    assert select_days({day: files}, {day: after}, held, force=True) == {day: files}
+    assert select_days({day: files}, {}, {}) == {day: files}
+
+
+def test_select_days_rebuilds_days_built_for_fewer_symbols(tmp_path: Path) -> None:
+    day = dt.date(2025, 9, 11)
+    files = _files(tmp_path, "2025-09-11", ("BTCUSDT", "ETHUSDT"))
+    later = max(f.mtime for f in files) + dt.timedelta(minutes=1)
+
+    todo = select_days({day: files}, {day: later}, {day: frozenset({"BTCUSDT"})})
+
+    assert todo == {day: files}
+
+
+def test_select_days_skips_days_whose_bars_hold_other_symbols(tmp_path: Path) -> None:
+    day = dt.date(2025, 9, 10)
+    files = _files(tmp_path, "2025-09-10", ("BTCUSDT",))
+    held = {day: frozenset({"BTCUSDT", "XEMUSDT"})}
+
+    assert select_days({day: files}, {}, held, force=True) == {}
+
+
+def test_insert_turns_lost_connections_into_retryable_errors(tmp_path: Path) -> None:
+    path = tmp_path / "x.csv.zst"
+    path.write_bytes(b"")
+    settings = Settings("localhost", 8123, "default", "", "market", tmp_path)
+    inserter = HttpInserter(settings, workers=1)
+
+    class LostPool:
+        def request(self, *args: object, **kwargs: object) -> object:
+            raise urllib3.exceptions.ProtocolError("Connection aborted")
+
+    inserter.pool = cast(urllib3.PoolManager, LostPool())
+    with pytest.raises(InsertError) as e:
+        inserter.insert("INSERT", path)
+    assert e.value.retryable
 
 
 def test_file_headers_are_the_datasets_without_exchange_and_symbol() -> None:

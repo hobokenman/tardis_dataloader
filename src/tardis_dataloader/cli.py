@@ -24,7 +24,7 @@ from tardis_dataloader.config import Settings, load_settings
 from tardis_dataloader.datasets import DATASETS
 from tardis_dataloader.files import SourceFile, discover
 from tardis_dataloader.loader import Loader, LoadError
-from tardis_dataloader.vikron import InsertError, VikronBarBuilder, discover_days
+from tardis_dataloader.vikron import InsertError, VikronBarBuilder, discover_days, select_days
 
 log = logging.getLogger("tardis_dataloader")
 
@@ -240,22 +240,14 @@ def vikron_main(argv: list[str] | None = None) -> int:
     args = parse_vikron_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     settings = load_settings()
-    try:
-        days = discover_days(args.root, args.start, args.end, args.symbols)
-    except LoadError as e:
-        log.error("%s", e)
-        return 1
+    days = discover_days(args.root, args.start, args.end, args.symbols)
     builder = VikronBarBuilder(connect(settings), settings, args.root, args.workers)
     if not args.dry_run:
         builder.ensure_tables()
-    if not args.force and not args.compare:
-        built = builder.built_days()
-        # A day is rebuilt when any of its files changed after it was built.
-        days = {
-            d: files
-            for d, files in days.items()
-            if d not in built or built[d] < max(f.mtime for f in files)
-        }
+    if not args.compare:
+        days = select_days(
+            days, builder.built_days(), builder.target_symbols(days), force=args.force
+        )
     todo = list(days.items())
     if args.limit is not None:
         todo = todo[: args.limit]
