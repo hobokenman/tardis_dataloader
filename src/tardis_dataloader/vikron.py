@@ -25,6 +25,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -44,6 +45,7 @@ from tardis_dataloader.datasets import (
     LOAD_LOG_TABLE,
     TIMESTAMP_TYPES,
     Dataset,
+    add_load_log_dropped_sql,
     create_load_log_sql,
 )
 from tardis_dataloader.files import read_header
@@ -124,6 +126,9 @@ def discover_days(
         if not base.is_dir():
             continue
         for path in base.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]/*.csv.zst"):
+            # Skip macOS AppleDouble metadata files (``._<name>``), as files.discover does.
+            if path.name.startswith("._") or not path.is_file():
+                continue
             y, m, d = path.parts[-4:-1]
             day = dt.date(int(y), int(m), int(d))
             if (start and day < start) or (end and day > end):
@@ -223,6 +228,10 @@ class InsertError(RuntimeError):
         self.retryable = retryable
 
 
+# Every file insert's query_id starts with this, so inserts left running by a lost
+# connection can be killed before the day is retried.
+INSERT_QUERY_ID_PREFIX = "tardis-vikron-insert-"
+
 # ClickHouse error codes worth retrying the day for: out of memory, too many parts/queries.
 RETRYABLE_CODES = {241, 252, 202}
 
@@ -252,6 +261,7 @@ class HttpInserter:
             {
                 "query": sql,
                 "wait_end_of_query": 1,
+                "query_id": f"{INSERT_QUERY_ID_PREFIX}{uuid.uuid4().hex}",
                 "async_insert": 0,
                 **{f"param_{k}": v for k, v in parameters.items()},
             }
@@ -294,6 +304,7 @@ class VikronBarBuilder:
 
     def ensure_tables(self) -> None:
         self.client.command(create_load_log_sql(self.database))
+        self.client.command(add_load_log_dropped_sql(self.database))
         for dataset in DAY_DATASETS.values():
             # Recreated each run, empty, so they always match the dataset definitions.
             self.client.command(f"DROP TABLE IF EXISTS {self._table(dataset)}")
@@ -328,6 +339,14 @@ class VikronBarBuilder:
         }
 
     def clear(self) -> None:
+        """Empty the day tables, after stopping any insert a lost connection left running.
+
+        The server finishes an INSERT whose body it has received even when the client is gone,
+        and such late rows would land in the reloaded day. Run one builder at a time.
+        """
+        self.client.command(
+            f"KILL QUERY WHERE startsWith(query_id, '{INSERT_QUERY_ID_PREFIX}') SYNC"
+        )
         for dataset in DAY_DATASETS.values():
             self.client.command(f"TRUNCATE TABLE {self._table(dataset)}")
 

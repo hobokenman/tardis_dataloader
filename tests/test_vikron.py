@@ -76,6 +76,13 @@ def test_discover_days_leaves_out_only_symbols_lacking_a_file(tmp_path: Path) ->
     ]
 
 
+def test_discover_days_skips_appledouble_files(tmp_path: Path) -> None:
+    for t in DAY_DATASETS:
+        _write(tmp_path, t, "2025-09-11", "BTCUSDT")
+        _write(tmp_path, t, "2025-09-11", "._BTCUSDT")
+    assert {f.symbol for f in discover_days(tmp_path).days[dt.date(2025, 9, 11)]} == {"BTCUSDT"}
+
+
 def test_discover_days_keeps_symbols_of_any_name(tmp_path: Path) -> None:
     for t in DAY_DATASETS:
         _write(tmp_path, t, "2025-09-11", "币安人生USDT")

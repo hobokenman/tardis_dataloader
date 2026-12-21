@@ -252,12 +252,15 @@ def vikron_main(argv: list[str] | None = None) -> int:
     todo = list(days.items())
     if args.limit is not None:
         todo = todo[: args.limit]
+    # Symbols left out of the days this run builds: their bars will be missing.
+    chosen = {day for day, _ in todo}
+    incomplete = [(d, s) for d, s, _ in found.incomplete if d in chosen]
 
     log.info("vikron: %d days to %s", len(todo), "compare" if args.compare else "build")
     if args.dry_run:
         for day, files in todo:
             print(day, len(files) // 3, "symbols")
-        return 1 if found.incomplete else 0
+        return 1 if incomplete else 0
 
     total = 0
     mismatched = 0
@@ -281,17 +284,17 @@ def vikron_main(argv: list[str] | None = None) -> int:
         except (BuildError, LoadError, InsertError) as e:
             log.error("[%d/%d] %s", i, len(todo), e)
             return 1
-    if found.incomplete:
+    if incomplete:
         log.error(
             "%d symbol-days left out for lacking a file of some data type: %s",
-            len(found.incomplete),
-            ", ".join(f"{d} {s}" for d, s, _ in found.incomplete[:20]),
+            len(incomplete),
+            ", ".join(f"{d} {s}" for d, s in incomplete[:20]),
         )
     if args.compare:
         log.info("done: %d days compared, %d with differences", len(todo), mismatched)
-        return 1 if mismatched or found.incomplete else 0
+        return 1 if mismatched or incomplete else 0
     log.info("done: %d days, %d bars", len(todo), total)
-    return 1 if found.incomplete else 0
+    return 1 if incomplete else 0
 
 
 def load_with_retry(loader: Loader, source: SourceFile) -> int:
