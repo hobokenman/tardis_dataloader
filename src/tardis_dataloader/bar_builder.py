@@ -70,10 +70,57 @@ class BarBuilder:
         )
         return {day: built_at for day, built_at in result.result_rows}
 
-    def build_day(self, day: dt.date, sources: dict[str, tuple[int, dt.datetime]]) -> int:
-        """Replace the day's partition with bars built from its sources; return the bar count."""
-        partition_id = day.strftime("%Y%m%d")
+    def build_day(
+        self,
+        day: dt.date,
+        sources: dict[str, tuple[int, dt.datetime]],
+        symbols: frozenset[str] | None = None,
+    ) -> int:
+        """Replace the day's partition with bars built from its sources; return the bar count.
+
+        With ``symbols``, the sources hold only those symbols, so the swap is refused if the
+        target's partition has bars of any other symbol: replacing it would delete them.
+        """
         started = time.monotonic()
+        bars = self.stage_day(day, sources)
+        partition_id = day.strftime("%Y%m%d")
+        if symbols is not None:
+            others = self.client.query(
+                f"SELECT uniqExact(symbol) FROM {self.table} "
+                f"WHERE _partition_id = {{p:String}} AND symbol NOT IN {{s:Array(String)}}",
+                parameters={"p": partition_id, "s": sorted(symbols)},
+            ).result_rows
+            if others and int(others[0][0]):
+                self.client.command(f"TRUNCATE TABLE {self.staging}")
+                raise BuildError(
+                    f"{self.bars.table} {day}: the target holds bars of {others[0][0]} symbols "
+                    f"the sources lack; replacing the partition would delete them. "
+                    f"Target table left unchanged."
+                )
+        if bars:
+            self.client.command(
+                f"ALTER TABLE {self.table} "
+                f"REPLACE PARTITION ID '{partition_id}' FROM {self.staging}"
+            )
+        else:
+            self.client.command(f"ALTER TABLE {self.table} DROP PARTITION ID '{partition_id}'")
+        self.client.command(f"TRUNCATE TABLE {self.staging}")
+
+        self.client.insert(
+            f"{self.database}.{BAR_LOG_TABLE}",
+            [[self.bars.table, day, bars]],
+            column_names=["table", "day", "bars"],
+        )
+        log.info("%s %s: %d bars, %.1fs", self.bars.table, day, bars, time.monotonic() - started)
+        return bars
+
+    def stage_day(self, day: dt.date, sources: dict[str, tuple[int, dt.datetime]]) -> int:
+        """Build the day's bars into the emptied staging table and check them; return the count.
+
+        Raises BuildError, leaving the target untouched, unless staging holds exactly the
+        day's partition and every check total equals its source's row count.
+        """
+        partition_id = day.strftime("%Y%m%d")
         self.client.command(f"TRUNCATE TABLE {self.staging}")
         columns = ", ".join(f"`{c}`" for c in self.bars.column_names)
         self.client.command(
@@ -99,22 +146,6 @@ class BarBuilder:
                     f"{self.bars.table} {day}: {expr} = {got} but {table} has {expected} "
                     f"rows that day. Target table left unchanged."
                 )
-
-        if bars:
-            self.client.command(
-                f"ALTER TABLE {self.table} "
-                f"REPLACE PARTITION ID '{partition_id}' FROM {self.staging}"
-            )
-        else:
-            self.client.command(f"ALTER TABLE {self.table} DROP PARTITION ID '{partition_id}'")
-        self.client.command(f"TRUNCATE TABLE {self.staging}")
-
-        self.client.insert(
-            f"{self.database}.{BAR_LOG_TABLE}",
-            [[self.bars.table, day, bars]],
-            column_names=["table", "day", "bars"],
-        )
-        log.info("%s %s: %d bars, %.1fs", self.bars.table, day, bars, time.monotonic() - started)
         return bars
 
 
