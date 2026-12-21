@@ -578,6 +578,7 @@ source = { editable = "." }
 dependencies = [
     { name = "clickhouse-connect" },
     { name = "python-dotenv" },
+    { name = "urllib3" },
     { name = "zstandard" },
 ]
 
@@ -592,6 +593,7 @@ dev = [
 requires-dist = [
     { name = "clickhouse-connect", specifier = ">=1.11.0" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
+    { name = "urllib3", specifier = ">=2.8.0" },
     { name = "zstandard", specifier = ">=0.25.0" },
 ]
 

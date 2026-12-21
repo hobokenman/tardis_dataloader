@@ -1,4 +1,5 @@
-"""Command line entry points: ``uv run tardis-load <dataset>`` and ``uv run tardis-bars <bars>``."""
+"""Command line entry points: ``uv run tardis-load <dataset>``, ``uv run tardis-bars <bars>``
+and ``uv run tardis-vikron-bars``."""
 
 from __future__ import annotations
 
@@ -6,9 +7,11 @@ import argparse
 import datetime as dt
 import functools
 import logging
+import os
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import TypeVar
 
 import clickhouse_connect
@@ -21,6 +24,7 @@ from tardis_dataloader.config import Settings, load_settings
 from tardis_dataloader.datasets import DATASETS
 from tardis_dataloader.files import SourceFile, discover
 from tardis_dataloader.loader import Loader, LoadError
+from tardis_dataloader.vikron import InsertError, VikronBarBuilder, discover_days
 
 log = logging.getLogger("tardis_dataloader")
 
@@ -200,6 +204,97 @@ def hourly_bars_main(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+DEFAULT_VIKRON_ROOT = "~/market-data/vikron"
+
+
+def parse_vikron_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Build futures one-minute bars from Vikron's per-symbol daily files, "
+        "or (--compare) check them against the bars already built."
+    )
+    p.add_argument(
+        "--root",
+        type=Path,
+        default=Path(os.getenv("VIKRON_DATA_ROOT", DEFAULT_VIKRON_ROOT)).expanduser(),
+        help=f"Vikron download root (default $VIKRON_DATA_ROOT or {DEFAULT_VIKRON_ROOT})",
+    )
+    p.add_argument("--start", type=dt.date.fromisoformat, help="first day (YYYY-MM-DD)")
+    p.add_argument("--end", type=dt.date.fromisoformat, help="last day (YYYY-MM-DD)")
+    p.add_argument("--symbols", nargs="+", help="only these symbols (default: every file)")
+    p.add_argument("--workers", type=positive_int, default=8, help="parallel file inserts")
+    p.add_argument("--limit", type=positive_int, help="build at most N days")
+    p.add_argument("--force", action="store_true", help="rebuild days already built")
+    p.add_argument(
+        "--compare",
+        action="store_true",
+        help="build into staging only and compare with the target's bars; never swap",
+    )
+    p.add_argument("--dry-run", action="store_true", help="list the days that would be built")
+    args = p.parse_args(argv)
+    if args.start and args.end and args.start > args.end:
+        p.error(f"--start {args.start} is after --end {args.end}")
+    return args
+
+
+def vikron_main(argv: list[str] | None = None) -> int:
+    args = parse_vikron_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    settings = load_settings()
+    try:
+        days = discover_days(args.root, args.start, args.end, args.symbols)
+    except LoadError as e:
+        log.error("%s", e)
+        return 1
+    builder = VikronBarBuilder(connect(settings), settings, args.root, args.workers)
+    if not args.dry_run:
+        builder.ensure_tables()
+    if not args.force and not args.compare:
+        built = builder.built_days()
+        # A day is rebuilt when any of its files changed after it was built.
+        days = {
+            d: files
+            for d, files in days.items()
+            if d not in built or built[d] < max(f.mtime for f in files)
+        }
+    todo = list(days.items())
+    if args.limit is not None:
+        todo = todo[: args.limit]
+
+    log.info("vikron: %d days to %s", len(todo), "compare" if args.compare else "build")
+    if args.dry_run:
+        for day, files in todo:
+            print(day, len(files) // 3, "symbols")
+        return 0
+
+    total = 0
+    mismatched = 0
+    for i, (day, files) in enumerate(todo, 1):
+        try:
+            if args.compare:
+                counts = with_retry(str(day), functools.partial(builder.compare_day, day, files))
+                bad = {k: v for k, v in counts.items() if v and k not in ("bars", "target_bars")}
+                log.info(
+                    "[%d/%d] %s: %d bars, target %d, %s",
+                    i,
+                    len(todo),
+                    day,
+                    counts["bars"],
+                    counts["target_bars"],
+                    f"DIFFERENT {bad}" if bad else "identical",
+                )
+                mismatched += bool(bad)
+            else:
+                total += with_retry(str(day), functools.partial(builder.build_day, day, files))
+        except (BuildError, LoadError, InsertError) as e:
+            log.error("[%d/%d] %s", i, len(todo), e)
+            return 1
+    if args.compare:
+        log.info("done: %d days compared, %d with differences", len(todo), mismatched)
+        return 1 if mismatched else 0
+    log.info("done: %d days, %d bars", len(todo), total)
+    return 0
+
+
 def load_with_retry(loader: Loader, source: SourceFile) -> int:
     return with_retry(source.name, lambda: loader.load_file(source))
 
@@ -213,6 +308,12 @@ def with_retry(label: str, attempt: Callable[[], T]) -> T:
     for delay in (*RETRY_DELAYS_S, None):
         try:
             return attempt()
+        except InsertError as e:
+            if not e.retryable or delay is None:
+                raise
+            log.warning("%s: %s, retrying in %ds", label, e, delay)
+            time.sleep(delay)
+            continue
         except ClickHouseError as e:
             if isinstance(e, OperationalError):
                 reason = "connection to server lost"
